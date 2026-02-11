@@ -1,0 +1,321 @@
+#!/usr/bin/env bash
+
+####################################################################################################
+# This file has three parts, separated by "#####..." lines
+#
+# 1. Outer build: selected with a "--build" flag (also triggered when running without arguments and
+#    the configured image name doesn't exist). This part drives the process of building the docker
+#    image: it runs a fresh OS image; uses step #2 to install stuff in it; and creates an image from
+#    the results.
+#
+# 2. Inner build: the actual in-docker building of the image. The outer build step runs this using
+#    an "--inner-build--" flag, and information that is used to recreate a similar in-docker user
+#    account that is the same as the real user (including the home directory).
+#
+# 3. Runtime: the actual running of the container, when used without one of the build flags. Will
+#    auto-call step #1 if the image doesn't exist.
+#    * Use `/sbin/entrypoint` to do some work when the container is started
+#    * Use `--keep` to avoid rebuilding the image when this file changes (useful for debugging)
+#
+# Normally, run this script without arguments to start a container, building the image if it doesn't
+# exist or if this script changed; if a container is already running, it will exec a new shell in
+# the existing container. Use `--help` to see other options.
+
+####################################################################################################
+# >> Configuration
+
+author=eli@barzilay.org
+iname=zuzi
+base=ubuntu:latest
+
+####################################################################################################
+# >> Utilities
+
+set -eu -o pipefail; shopt -s extglob
+die() { echo "error: $*" 1>&2; exit 1; }
+
+setvars() { # sets $rest to leftovers
+  while [[ $# -gt 0 ]]; do
+    if [[ "$1" != ?*=* ]]; then break; fi
+    var="${1%%=*}" val="${1#*=}"
+    printf -v "$var" "%s" "$val"
+    if [[ "$var" != *[a-z]* ]]; then export "${1%%=*}"; fi
+    shift
+  done
+  rest=("$@")
+}
+
+mode=""
+if [[ "${1-}" = --?* ]]; then
+  if [[ "$1" != --@(build|inner-build--|keep|kill|help) ]]; then die "unknown flag: $1"; fi
+  mode="${1#--}"; mode="${mode%--}"; shift
+  if [[ "${1-}" = --?* ]]; then die "can only use one mode argument"; fi
+fi
+
+if [[ $mode = help ]]; then
+  echo "usage: in-docker [--build | --keep | --kill]"
+  echo
+  echo "  --build   build the docker image"
+  echo "            automatically done if the image is missing or this file changes"
+  echo "  --keep    do not rebuild the image if this file changed (to debug the image)"
+  echo "  --kill    stop and remove any running container of this image"
+  exit 0
+fi
+
+quietly() {
+  # run a command, capturing all output to /tmp/qlog; print the log on failure
+  # otherwise show nothing
+  "$@" >/tmp/qlog 2>&1 || {
+    if [[ -s /tmp/qlog ]]; then
+      echo "==================== vvv $1 vvv ===================="
+      cat /tmp/qlog
+      echo "==================== ^^^ $1 ^^^ ===================="
+    fi
+    rm /tmp/qlog
+    die "command failed: $*, see log above"
+  }
+  rm /tmp/qlog
+}
+
+inDocker() { [[ -e /.dockerenv ]]; }
+isRunning() { [[ -n "$(docker ps -a -q --filter name="^$iname\$")" ]]; }
+
+hash="$(sha1sum "$0")"; hash="${hash%% *}" # detect changes in this file
+
+# shared options for both the build run and the actual container run
+run_opts=()
+run_opts+=(--privileged)      # no restrictions
+# run_opts+=(--net host)        # use host network directly
+run_opts+=(--hostname $iname) # set hostname
+run_opts+=(-v "$HOME:$HOME")  # mount home dir (rw mode)
+
+####################################################################################################
+# >> Outer build
+if [[ $mode = build ]]; then
+if isRunning; then die "the container is running, cannot --build"; fi
+if [[ $# -gt 0 ]]; then die "--build does not expect additional arguments"; fi
+if inDocker; then die "cannot --build in a container"; fi
+echo "*** Outer build"
+
+# kill a stale build process, in case there is one that got stuck
+docker rm -f $iname-build >/dev/null 2>&1 || :
+
+# start a fresh docker of $base, and run this script to do the inner build (give it the information
+# needed to create a user in the image that is like the real user)
+quietly docker pull $base
+docker run -i "${run_opts[@]}" --name=$iname-build -v "$0":/inner-build $base \
+  /inner-build --inner-build-- \
+    uid=$(id -u) user=$(id -nu) gid=$(id -g) group=$(id -ng) \
+    home="$HOME" shell="$SHELL"
+
+echo "*** Committing build as $iname"
+# keep a backup of current image, if any
+docker rmi $iname:old >/dev/null 2>&1 || :
+docker tag $iname $iname:old >/dev/null 2>&1 || :
+quietly docker commit --author "$author" --change='
+  WORKDIR '"$HOME"'
+  USER '"$(id -nu)"'
+  ENTRYPOINT ["/sbin/entrypoint"]
+  LABEL hash='"$hash"'
+  ' $iname-build $iname
+quietly docker rm -f $iname-build
+
+####################################################################################################
+# >> Inner build
+elif [[ $mode = inner-build ]]; then
+if [[ $# -eq 0 ]]; then die "inner-build expects additional arguments"; fi
+if ! inDocker; then die "inner-build must run in a container"; fi
+echo "*** Inner build"
+
+setvars "$@"
+if [[ "${#rest[@]}" -gt 0 ]]; then die "bad inner-build argument: $x"; fi
+
+aptq() {
+  DEBIAN_FRONTEND=noninteractive quietly \
+    apt-get -qq -y -o=Dpkg::Use-Pty=0 "$@"
+}
+
+echo " - apt update + upgrade"
+aptq update && aptq upgrade
+
+echo " - apt install packages"
+
+# basic utilities
+pkgs=(ca-certificates apt-transport-https software-properties-common)
+pkgs+=(tar git sudo file locales tzdata psmisc)
+# convenience commandline tools
+pkgs+=(zip unzip tree symlinks tig bsdextrautils)
+# network utils
+pkgs+=(curl wget ssh-client netcat-openbsd socat openbsd-inetd)
+pkgs+=(net-tools iputils-ping iputils-tracepath bind9-dnsutils bind9-host)
+# debugging tools
+pkgs+=(strace lsof)
+# convenience interactive tools
+pkgs+=(htop less fzf vim nano zsh)
+# required packages
+pkgs+=(jq uuid)
+pkgs+=(libatomic1) # for newer node
+# python
+pkgs+=(python3 python-is-python3 python3-pip pipx)
+#
+aptq install --no-install-recommends "${pkgs[@]}"
+
+echo " - set up environment"
+quietly locale-gen en_US.UTF-8
+quietly update-locale LANG=en_US.UTF-8
+
+echo " - apt install X packages"
+aptq install --no-install-recommends x11-apps xterm xauth
+
+echo " - apt install GH cli"
+ghpkg="https://cli.github.com/packages"
+ghkey="/etc/apt/keyrings/githubcli-archive-keyring.gpg"
+curl -sfSL "$ghpkg/githubcli-archive-keyring.gpg" -o "$ghkey"
+echo "deb [arch=$(dpkg --print-architecture) signed-by=$ghkey] $ghpkg stable main" \
+     > "/etc/apt/sources.list.d/github-cli.list"
+aptq update
+aptq install --no-install-recommends -y gh
+
+echo " - install node via nno"
+curl -sfSL https://raw.githubusercontent.com/elibarzilay/nno/main/nno \
+  > /usr/local/bin/n
+chmod +x /usr/local/bin/n
+quietly n lts
+
+echo " - apt install browsers from xtradeb"
+quietly add-apt-repository ppa:xtradeb/apps
+aptq install firefox chromium
+
+echo " - apt cleanup"
+aptq clean
+
+echo " - sudo conveniences"
+{ echo 'ALL ALL=(ALL) NOPASSWD: ALL'     # no password
+  echo 'Defaults admin_flag="/dev/null"' # and no annoying file
+  echo 'Defaults env_keep += "HOME"'     # also keep HOME
+  echo 'Defaults !always_set_home'
+  echo 'Defaults !fqdn'                  # disable hostname lookup
+} > /etc/sudoers.d/no-passwd
+
+echo " - setup user info"
+# ubuntu >=24 comes with an annoying "ubuntu" account with the popular 1000 uid
+touch /var/mail/ubuntu; chown ubuntu /var/mail/ubuntu; userdel -r ubuntu
+# create the inner docker user, so it looks like the outer real user
+echo "$group:x:$gid:" >> "/etc/group"
+useradd -u "$uid" -g "$gid" -d "$home" -s "$shell" -G "sys,adm,sudo" "$user"
+
+echo " - create /sbin/entrypoint"
+# this function's body is extracted below to create /sbin/entrypoint (after `setvars`)
+entrypoint_code() {
+  set -- "${rest[@]}"
+  # set the timezone
+  if [[ -e "/usr/share/zoneinfo/$TZ" ]]; then
+    sudo ln -snf "/usr/share/zoneinfo/$TZ" /etc/localtime
+    echo "$TZ" | sudo tee /etc/timezone >/dev/null
+  fi
+  # * setup X11 auth when needed
+  if [[ -n "${xcookie-}" && "${DISPLAY-}" = localhost:* && -e "$HOME/.Xauthority" ]]; then
+    export XAUTHORITY="/tmp/.Xauthority"
+    cp "$HOME/.Xauthority" "$XAUTHORITY"
+    export DISPLAY=":${DISPLAY#*:}"
+    xauth add $DISPLAY . $xcookie
+  fi
+  # setup run
+  cmd=()
+  if [[ -n "${cd-}" ]]; then cd "$cd"; fi
+  if [[ "${runmode-}" = exec ]]; then cmd+=(exec); fi
+  if [[ -n "${sudo-}" ]]; then cmd+=(sudo -Eu "$sudo"); fi
+  cmd+=("$SHELL")
+  if [[ $# -eq 0 ]]; then cmd+=(-i); else cmd+=("$@"); fi
+  unset cd runmode sudo xcookie
+  # run
+  # echo ">>> ${cmd[*]}"
+  "${cmd[@]}"
+  # wait for all processes to die (not in exec mode, which ends in the above)
+  cd /proc; shopt -s nullglob; export GLOBIGNORE="$$:[^0-9]*"; n=10 num=0
+  until pids=(*); [[ "${#pids[@]}" = 0 ]]; do
+    if ((n-- <= 0)); then
+      if [[ "${#pids[@]}" != "$num" ]]; then
+        num="${#pids[@]}"
+        echo "waiting for $num processes to die (Ctrl+C to abort now)"
+      fi
+      n=100
+    fi
+    sleep 0.2
+  done
+}
+# create the entrypoint script by extracting the body of `setvars` and the above
+awk <"$0" >/sbin/entrypoint '
+  BEGIN { print("#!/bin/bash") }
+  /^setvars\(\) {/          { x = 1; print("#"); next }
+  /^entrypoint_code\(\) {/  { x = 1; print("#"); next }
+  x && /^}$/                { x = 0; next }
+  x { sub(/^  /, ""); print }
+'
+chmod +x /sbin/entrypoint
+
+####################################################################################################
+# >> Runtime
+else
+if inDocker; then die "cannot run inside itself"; fi
+
+if [[ $mode = kill ]]; then
+  if ! isRunning; then die "no $iname container is running"; fi
+  echo -n "killing: "; docker rm -f "$iname"
+  exit
+fi
+
+# working directory, if in $HOME
+if [[ "$PWD" = "$HOME"/?* ]]; then vars+=(-e "cd=$PWD"); fi
+# root user, if we're root
+if [[ $(id -u) = 0 ]]; then vars+=(-e "sudo=root"); fi
+# timezone (set by /sbin/entrypoint)
+TZ="$(readlink /etc/localtime)"; TZ="${TZ##*/zoneinfo/}"; vars+=(-e "TZ=$TZ")
+# X-related info, if we have a DISPLAY
+if [[ -n "${DISPLAY-}" ]]; then
+  vars+=(-e "DISPLAY=$DISPLAY")
+  if [[ -e "$HOME/.Xauthority" ]]; then
+    xcookie="$(xauth list $DISPLAY)"; xcookie="${xcookie##* }"; vars+=(-e "xcookie=$xcookie")
+  fi
+fi
+
+if isRunning; then
+  echo "entering existing $iname container"
+  vars+=(-e "runmode=exec")
+  exec docker exec "${vars[@]}" -it "$iname" /sbin/entrypoint "$@"
+fi
+
+# if the image is missing, run a build first
+if [[ -z "$(docker images -q $iname:latest 2> /dev/null)" ]]; then
+  echo ">>> Image '$iname' missing, building it"
+  sleep 1
+  "$0" --build
+fi
+# also rebuild when this file changes
+# (use "--keep" to avoid when playing with this file)
+if [[ $mode != keep ]]; then
+  imagehash="$(docker inspect --format='{{ index .Config.Labels "hash" }}' $iname)"
+  if [[ "$hash" != "$imagehash" ]]; then
+    echo ">>> Image config changed, rebuilding it"
+    sleep 3 # time to break
+    "$0" --build
+  fi
+fi
+
+# construct the docker run command...
+run=(docker run)
+run+=("${run_opts[@]}" "${vars[@]}") # shared options & vars
+run+=(-it) # use a tty
+run+=(--rm) # remove container when done
+run+=(--name=$iname) # name the container
+if [[ -e /tmp/.X11-unix ]]; then
+  run+=(-v /tmp/.X11-unix:/tmp/.X11-unix) # forward direct X11 display (if used)
+fi
+# run+=(--dns 1.1.1.1 --dns 8.8.8.8) # set DNS
+run+=(${DOCKER_ARGS-}) # extra args, if specified
+run+=($iname) # run the image
+
+exec "${run[@]}" "$@"
+
+fi
+####################################################################################################
